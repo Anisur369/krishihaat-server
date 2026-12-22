@@ -57,14 +57,21 @@ const toObjectId = (id) => (ObjectId.isValid(id) ? new ObjectId(id) : null);
 const asyncHandler = (fn) => (req, res, next) =>
   Promise.resolve(fn(req, res, next)).catch(next);
 
-// Optional JWKS verifier for BetterAuth/OIDC tokens + HS256 JWT fallback
-const jwks = process.env.BETTER_AUTH_JWKS_URL
-  ? createRemoteJWKSet(new URL(process.env.BETTER_AUTH_JWKS_URL))
-  : null;
+// JWT verification: Better Auth JWKS (EdDSA) via BETTER_AUTH_JWKS_URL, or
+// derived from BETTER_AUTH_URL + /api/auth/jwks. Optional HS256 JWT_SECRET fallback.
+const normalizeUrl = (value) => String(value || '').trim().replace(/\/+$/, '');
+const authBaseUrl = normalizeUrl(process.env.BETTER_AUTH_URL);
+const jwksUrl =
+  normalizeUrl(process.env.BETTER_AUTH_JWKS_URL) ||
+  (authBaseUrl ? `${authBaseUrl}/api/auth/jwks` : '');
+const jwks = jwksUrl ? createRemoteJWKSet(new URL(jwksUrl)) : null;
 
 async function decodeBearerToken(token) {
   if (jwks) {
-    const { payload } = await jwtVerify(token, jwks);
+    const { payload } = await jwtVerify(token, jwks, {
+      issuer: authBaseUrl || undefined,
+      audience: authBaseUrl || undefined,
+    });
     return payload;
   }
   if (process.env.JWT_SECRET) {
@@ -72,10 +79,7 @@ async function decodeBearerToken(token) {
     const { payload } = await jwtVerify(token, secret);
     return payload;
   }
-  // Dev fallback only if no JWT secret/JWKS is configured
-  const parts = token.split('.');
-  if (parts.length !== 3) throw new Error('Malformed token');
-  return JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+  throw new Error('Token verification is not configured');
 }
 
 // ---------------- Auth & Role Middlewares ----------------
@@ -86,8 +90,11 @@ const verifyToken = asyncHandler(async (req, res, next) => {
 
   try {
     const payload = await decodeBearerToken(token);
-    const email = (payload.email || req.headers['x-user-email'] || '').toLowerCase();
-    if (!email) return res.status(401).json({ message: 'Unauthorized: invalid token payload' });
+    const email =
+      typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+    if (!email) {
+      return res.status(401).json({ message: 'Unauthorized: invalid token payload' });
+    }
     req.user = { ...payload, email };
     next();
   } catch {
@@ -102,7 +109,7 @@ const verifyUser = asyncHandler(async (req, res, next) => {
   const dbUser = await attachDbUser(req.user.email);
   if (!dbUser) return res.status(403).json({ message: 'Forbidden: user not found' });
   if ((dbUser.role || 'user') !== 'user') {
-    return res.status(403).json({ message: 'Forbidden: buyers only' });
+    return res.status(403).json({ message: 'Forbidden: users only' });
   }
   req.dbUser = dbUser;
   next();
@@ -159,8 +166,6 @@ app.get('/api/batches', asyncHandler(async (req, res) => {
     const rx = new RegExp(req.query.search.trim(), 'i');
     query.$or = [{ title: rx }, { cropName: rx }];
   }
-
-  console.log("hello world")
 
   const sortMap = {
     'price-asc': { pricePerKg: 1, createdAt: -1 },
@@ -221,7 +226,55 @@ app.patch('/api/profile', verifyToken, asyncHandler(async (req, res) => {
   res.json({ message: 'Profile updated', user: updated });
 }));
 
-// ---------------- Buyer: Orders & Payments ----------------
+// ---------------- User: Orders & Payments ----------------
+function isSslcommerzConfigured() {
+  return Boolean(process.env.SSLCOMMERZ_STORE_ID && process.env.SSLCOMMERZ_STORE_PASS);
+}
+
+async function createSslcommerzSession(order) {
+  const serverUrl = process.env.SERVER_URL || `http://localhost:${port}`;
+  const isSandbox = (process.env.SSLCOMMERZ_SANDBOX || 'true') === 'true';
+  const initUrl = isSandbox
+    ? 'https://sandbox.sslcommerz.com/gwprocess/v4/api.php'
+    : 'https://securepay.sslcommerz.com/gwprocess/v4/api.php';
+
+  const formBody = new URLSearchParams({
+    store_id: process.env.SSLCOMMERZ_STORE_ID || '',
+    store_passwd: process.env.SSLCOMMERZ_STORE_PASS || '',
+    total_amount: String(order.totalAmount),
+    currency: 'BDT',
+    tran_id: order.tranId,
+    success_url: `${serverUrl}/api/payment/success`,
+    fail_url: `${serverUrl}/api/payment/fail`,
+    cancel_url: `${serverUrl}/api/payment/cancel`,
+    shipping_method: 'Courier',
+    product_name: order.batchTitle || order.cropName || 'Harvest pre-order',
+    product_category: order.category || 'Agriculture',
+    product_profile: 'non-physical-goods',
+    cus_name: order.buyerName,
+    cus_email: order.buyerEmail,
+    cus_add1: order.deliveryAddress,
+    cus_city: order.deliveryDistrict,
+    cus_country: 'Bangladesh',
+    cus_phone: order.buyerPhone,
+    ship_name: order.buyerName,
+    ship_add1: order.deliveryAddress,
+    ship_city: order.deliveryDistrict,
+    ship_country: 'Bangladesh',
+  });
+
+  const sslRes = await fetch(initUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: formBody.toString(),
+  });
+  const sslData = await sslRes.json().catch(() => ({}));
+  if (!sslData?.GatewayPageURL) {
+    throw new Error('Failed to initiate SSLCommerz payment');
+  }
+  return sslData.GatewayPageURL;
+}
+
 app.post('/api/orders', verifyToken, verifyUser, asyncHandler(async (req, res) => {
   const { batchId, buyerPhone, deliveryDistrict, deliveryAddress, quantityKg } = req.body;
   const oid = toObjectId(batchId);
@@ -259,11 +312,12 @@ app.post('/api/orders', verifyToken, verifyUser, asyncHandler(async (req, res) =
     batchId: oid,
     batchTitle: batch.title,
     cropName: batch.cropName,
+    category: batch.category || 'Agriculture',
     image: batch.image,
     harvestDate: batch.harvestDate,
     operatorEmail: batch.operatorEmail,
     farmName: batch.farmName,
-    buyerName: req.dbUser.name || req.user.name || 'Buyer',
+    buyerName: req.dbUser.name || req.user.name || 'User',
     buyerEmail: req.user.email,
     buyerPhone: String(buyerPhone).trim(),
     deliveryDistrict: String(deliveryDistrict).trim(),
@@ -279,57 +333,14 @@ app.post('/api/orders', verifyToken, verifyUser, asyncHandler(async (req, res) =
   };
 
   const insertRes = await ordersCollection.insertOne(orderDoc);
-  const serverUrl = process.env.SERVER_URL || `http://localhost:${port}`;
-  const isSandbox = (process.env.SSLCOMMERZ_SANDBOX || 'true') === 'true';
-  const initUrl = isSandbox
-    ? 'https://sandbox.sslcommerz.com/gwprocess/v4/api.php'
-    : 'https://securepay.sslcommerz.com/gwprocess/v4/api.php';
-
-  const formBody = new URLSearchParams({
-    store_id: process.env.SSLCOMMERZ_STORE_ID || '',
-    store_passwd: process.env.SSLCOMMERZ_STORE_PASS || '',
-    total_amount: String(totalAmount),
-    currency: 'BDT',
-    tran_id: tranId,
-    success_url: `${serverUrl}/api/payment/success`,
-    fail_url: `${serverUrl}/api/payment/fail`,
-    cancel_url: `${serverUrl}/api/payment/cancel`,
-    shipping_method: 'Courier',
-    product_name: batch.title,
-    product_category: batch.category || 'Agriculture',
-    product_profile: 'non-physical-goods',
-    cus_name: orderDoc.buyerName,
-    cus_email: orderDoc.buyerEmail,
-    cus_add1: orderDoc.deliveryAddress,
-    cus_city: orderDoc.deliveryDistrict,
-    cus_country: 'Bangladesh',
-    cus_phone: orderDoc.buyerPhone,
-    ship_name: orderDoc.buyerName,
-    ship_add1: orderDoc.deliveryAddress,
-    ship_city: orderDoc.deliveryDistrict,
-    ship_country: 'Bangladesh',
-  });
-
-  const sslRes = await fetch(initUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: formBody.toString(),
-  });
-  const sslData = await sslRes.json();
-
-  if (!sslData?.GatewayPageURL) {
-    return res.status(502).json({
-      message: 'Failed to initiate SSLCommerz payment',
-      orderId: insertRes.insertedId,
-      tranId,
-    });
-  }
 
   res.status(201).json({
+    message: 'Order confirmed. Continue to payment.',
     orderId: insertRes.insertedId,
     tranId,
     totalAmount,
-    GatewayPageURL: sslData.GatewayPageURL,
+    status: orderDoc.status,
+    paymentStatus: orderDoc.paymentStatus,
   });
 }));
 
@@ -340,6 +351,145 @@ app.get('/api/orders/my', verifyToken, verifyUser, asyncHandler(async (req, res)
   }
   const orders = await ordersCollection.find(filter).sort({ createdAt: -1 }).toArray();
   res.json({ orders });
+}));
+
+app.get('/api/orders/:id', verifyToken, verifyUser, asyncHandler(async (req, res) => {
+  const oid = toObjectId(req.params.id);
+  if (!oid) return res.status(400).json({ message: 'Invalid order id' });
+  const order = await ordersCollection.findOne({ _id: oid, buyerEmail: req.user.email });
+  if (!order) return res.status(404).json({ message: 'Order not found' });
+  res.json({ order, gatewayConfigured: isSslcommerzConfigured() });
+}));
+
+app.post('/api/orders/:id/pay', verifyToken, verifyUser, asyncHandler(async (req, res) => {
+  const oid = toObjectId(req.params.id);
+  if (!oid) return res.status(400).json({ message: 'Invalid order id' });
+  const order = await ordersCollection.findOne({ _id: oid, buyerEmail: req.user.email });
+  if (!order) return res.status(404).json({ message: 'Order not found' });
+  if (order.paymentStatus === 'paid') {
+    return res.status(400).json({ message: 'This order is already paid' });
+  }
+  if (order.paymentStatus === 'refund_pending') {
+    return res.status(400).json({ message: 'This order is awaiting a refund and cannot be paid again' });
+  }
+  if (!isSslcommerzConfigured()) {
+    return res.status(503).json({
+      message: 'Online payment gateway is not configured on the server.',
+      code: 'gateway_not_configured',
+      gatewayConfigured: false,
+    });
+  }
+
+  const batch = await batchesCollection.findOne({ _id: order.batchId });
+  if (!batch || batch.status !== 'open') {
+    return res.status(400).json({ message: 'This batch is no longer open for orders' });
+  }
+  if (new Date(batch.harvestDate) < new Date()) {
+    return res.status(400).json({ message: 'Harvest date has already passed' });
+  }
+  if (Number(batch.availableKg || 0) < Number(order.quantityKg || 0)) {
+    return res.status(400).json({ message: 'Not enough available kg in this batch' });
+  }
+
+  const tranId = `KH-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  const updatedOrder = await ordersCollection.findOneAndUpdate(
+    { _id: order._id },
+    { $set: { tranId, status: 'pending', paymentStatus: 'unpaid' } },
+    { returnDocument: 'after' }
+  );
+  const paymentOrder = updatedOrder || { ...order, tranId };
+
+  try {
+    const gatewayUrl = await createSslcommerzSession(paymentOrder);
+    res.json({ orderId: order._id, tranId, GatewayPageURL: gatewayUrl });
+  } catch (err) {
+    res.status(502).json({
+      message: err?.message || 'Failed to initiate SSLCommerz payment',
+      orderId: order._id,
+      tranId,
+    });
+  }
+}));
+
+app.post('/api/orders/:id/demo-pay', verifyToken, verifyUser, asyncHandler(async (req, res) => {
+  if (isSslcommerzConfigured()) {
+    return res.status(403).json({
+      message: 'Demo payment is disabled because SSLCommerz is configured on the server.',
+    });
+  }
+
+  const oid = toObjectId(req.params.id);
+  if (!oid) return res.status(400).json({ message: 'Invalid order id' });
+  const order = await ordersCollection.findOne({ _id: oid, buyerEmail: req.user.email });
+  if (!order) return res.status(404).json({ message: 'Order not found' });
+  if (order.paymentStatus === 'paid') {
+    return res.status(400).json({ message: 'This order is already paid' });
+  }
+  if (order.paymentStatus === 'refund_pending') {
+    return res.status(400).json({ message: 'This order is awaiting a refund and cannot be paid again' });
+  }
+
+  const batch = await batchesCollection.findOne({ _id: order.batchId });
+  if (!batch || batch.status !== 'open') {
+    return res.status(400).json({ message: 'This batch is no longer open for orders' });
+  }
+  if (new Date(batch.harvestDate) < new Date()) {
+    return res.status(400).json({ message: 'Harvest date has already passed' });
+  }
+  if (Number(batch.availableKg || 0) < Number(order.quantityKg || 0)) {
+    return res.status(400).json({ message: 'Not enough available kg in this batch' });
+  }
+
+  const updatedBatch = await batchesCollection.findOneAndUpdate(
+    {
+      _id: order.batchId,
+      status: 'open',
+      availableKg: { $gte: order.quantityKg },
+    },
+    { $inc: { availableKg: -order.quantityKg } },
+    { returnDocument: 'after' }
+  );
+
+  const paymentDoc = {
+    orderId: order._id,
+    batchId: order.batchId,
+    tranId: order.tranId,
+    valId: `DEMO-${order.tranId}`,
+    amount: Number(order.totalAmount || 0),
+    currency: 'BDT',
+    status: 'VALID',
+    cardType: 'Demo Payment',
+    buyerEmail: order.buyerEmail,
+    operatorEmail: order.operatorEmail,
+    cropName: order.cropName,
+    createdAt: new Date(),
+  };
+
+  if (!updatedBatch) {
+    await paymentsCollection.insertOne(paymentDoc);
+    await ordersCollection.updateOne(
+      { _id: order._id },
+      { $set: { status: 'cancelled', paymentStatus: 'refund_pending' } }
+    );
+    return res.json({
+      orderId: order._id,
+      tranId: order.tranId,
+      refundPending: true,
+      message: 'Stock ran out before your order could be confirmed.',
+    });
+  }
+
+  await paymentsCollection.insertOne(paymentDoc);
+  await ordersCollection.updateOne(
+    { _id: order._id },
+    { $set: { status: 'confirmed', paymentStatus: 'paid' } }
+  );
+  res.json({
+    orderId: order._id,
+    tranId: order.tranId,
+    paymentStatus: 'paid',
+    message: 'Demo payment successful',
+  });
 }));
 
 app.get('/api/payments/my', verifyToken, verifyUser, asyncHandler(async (req, res) => {
@@ -890,15 +1040,46 @@ app.get('/api/admin/stats', verifyToken, verifyAdmin, asyncHandler(async (req, r
 app.post('/api/ai/assistant', verifyToken, verifyUser, asyncHandler(async (req, res) => {
   const prompt = String(req.body.prompt || '').trim();
   if (!prompt) return res.status(400).json({ message: 'Prompt is required' });
-  if (!process.env.GEMINI_API_KEY) {
-    return res.status(503).json({ message: 'AI service is not configured on server' });
-  }
 
   const openBatches = await batchesCollection
     .find({ status: 'open', availableKg: { $gt: 0 } })
+    .sort({ createdAt: -1 })
     .limit(12)
     .project({ title: 1, cropName: 1, district: 1, pricePerKg: 1, availableKg: 1, farmName: 1 })
     .toArray();
+
+  if (!process.env.GEMINI_API_KEY) {
+    const stopwords = new Set([
+      'need', 'want', 'some', 'good', 'fresh', 'best', 'this', 'that', 'month',
+      'week', 'today', 'please', 'find', 'show', 'give', 'recommend', 'about',
+      'from', 'with', 'have', 'looking', 'buy', 'order', 'kg', 'kgs', 'for',
+      'the', 'and', 'any', 'near', 'available', 'price',
+    ]);
+    const query = prompt.toLowerCase();
+    const words = query.split(/\W+/).filter((w) => w.length > 2 && !stopwords.has(w));
+    const scored = openBatches
+      .map((batch) => {
+        const primary = `${batch.title} ${batch.cropName} ${batch.district}`.toLowerCase();
+        const secondary = `${batch.farmName || ''}`.toLowerCase();
+        const score = words.reduce((sum, word) => {
+          if (primary.includes(word)) return sum + 3;
+          if (secondary.includes(word)) return sum + 1;
+          return sum;
+        }, 0);
+        return { batch, score };
+      })
+      .sort((a, b) => b.score - a.score);
+    const matched = scored.filter((item) => item.score > 0).slice(0, 3).map((item) => item.batch);
+    const picks = matched.length ? matched : openBatches.slice(0, 3);
+    const lines = picks.map(
+      (b) =>
+        `- ${b.title} (${b.cropName}) in ${b.district}: BDT ${b.pricePerKg}/kg, ${b.availableKg} kg available from ${b.farmName || 'a verified farm'}`
+    );
+    const reply = picks.length
+      ? `Here are open harvest batches that match your request:\n${lines.join('\n')}\n\nVisit the Harvest Batches page to view details and place a pre-order.`
+      : 'There are no open harvest batches right now. Please check back soon.';
+    return res.json({ reply, fallback: true });
+  }
 
   const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
@@ -921,7 +1102,7 @@ app.post('/api/ai/assistant', verifyToken, verifyUser, asyncHandler(async (req, 
           role: 'user',
           parts: [
             {
-              text: `Open Batches Context: ${JSON.stringify(openBatches)}\n\nBuyer Question: ${prompt}`,
+              text: `Open Batches Context: ${JSON.stringify(openBatches)}\n\nUser Question: ${prompt}`,
             },
           ],
         },
