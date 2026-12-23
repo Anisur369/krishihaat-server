@@ -8,13 +8,35 @@ import { jwtVerify, createRemoteJWKSet } from 'jose';
 const port = process.env.PORT || 5000;
 const app = express();
 
-const allowedOrigins = (
-  process.env.CORS_ORIGINS ||
-  'http://localhost:3000,https://krishihaat.vercel.app'
-)
-  .split(',')
-  .map((o) => o.trim())
-  .filter(Boolean);
+const normalizeUrl = (value) => String(value || '').trim().replace(/\/+$/, '');
+const isLocalUrl = (value) =>
+  /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(normalizeUrl(value));
+
+const configuredClientUrl = normalizeUrl(process.env.CLIENT_URL);
+const configuredAuthUrl = normalizeUrl(process.env.BETTER_AUTH_URL);
+
+// On Vercel, ignore a localhost BETTER_AUTH_URL copied from local dev config.
+// CLIENT_URL (or a non-local BETTER_AUTH_URL) is the public Next.js origin.
+const clientUrl =
+  (configuredClientUrl && !isLocalUrl(configuredClientUrl) ? configuredClientUrl : '') ||
+  (configuredAuthUrl && !isLocalUrl(configuredAuthUrl) ? configuredAuthUrl : '') ||
+  configuredClientUrl ||
+  configuredAuthUrl ||
+  'http://localhost:3000';
+
+const allowedOrigins = [
+  ...new Set(
+    [
+      ...(process.env.CORS_ORIGINS ||
+        'http://localhost:3000,https://krishihaat.vercel.app,https://krishihaat-woad.vercel.app')
+        .split(',')
+        .map((o) => o.trim())
+        .filter(Boolean),
+      clientUrl,
+      configuredAuthUrl,
+    ].filter(Boolean)
+  ),
+];
 
 app.use(
   cors({
@@ -58,19 +80,38 @@ const asyncHandler = (fn) => (req, res, next) =>
   Promise.resolve(fn(req, res, next)).catch(next);
 
 // JWT verification: Better Auth JWKS (EdDSA) via BETTER_AUTH_JWKS_URL, or
-// derived from BETTER_AUTH_URL + /api/auth/jwks. Optional HS256 JWT_SECRET fallback.
-const normalizeUrl = (value) => String(value || '').trim().replace(/\/+$/, '');
-const authBaseUrl = normalizeUrl(process.env.BETTER_AUTH_URL);
+// derived from the client origin + /api/auth/jwks. Optional HS256 JWT_SECRET fallback.
+const authBaseUrl =
+  configuredAuthUrl && !(process.env.VERCEL && isLocalUrl(configuredAuthUrl))
+    ? configuredAuthUrl
+    : clientUrl;
 const jwksUrl =
   normalizeUrl(process.env.BETTER_AUTH_JWKS_URL) ||
   (authBaseUrl ? `${authBaseUrl}/api/auth/jwks` : '');
 const jwks = jwksUrl ? createRemoteJWKSet(new URL(jwksUrl)) : null;
 
+// Tokens are issued by the Next.js Better Auth instance. The deployed client
+// and local dev (localhost:3000) share the same JWKS key pair, so accept
+// issuer/audience values from the auth base, CORS origins (which include the
+// deployed client and local dev) and any explicit trusted origins.
+const trustedTokenOrigins = [
+  ...new Set(
+    [
+      authBaseUrl,
+      ...allowedOrigins,
+      ...(process.env.BETTER_AUTH_TRUSTED_ORIGINS || '')
+        .split(',')
+        .map((o) => normalizeUrl(o))
+        .filter(Boolean),
+    ].filter(Boolean)
+  ),
+];
+
 async function decodeBearerToken(token) {
   if (jwks) {
     const { payload } = await jwtVerify(token, jwks, {
-      issuer: authBaseUrl || undefined,
-      audience: authBaseUrl || undefined,
+      issuer: trustedTokenOrigins.length ? trustedTokenOrigins : undefined,
+      audience: trustedTokenOrigins.length ? trustedTokenOrigins : undefined,
     });
     return payload;
   }
@@ -554,7 +595,6 @@ async function validateSslPayment(valId) {
 }
 
 app.post('/api/payment/success', asyncHandler(async (req, res) => {
-  const clientUrl = process.env.CLIENT_URL || 'http://localhost:3000';
   const { tran_id, val_id, amount, card_type } = req.body;
 
   const order = await ordersCollection.findOne({ tranId: tran_id });
@@ -637,7 +677,6 @@ app.post('/api/payment/success', asyncHandler(async (req, res) => {
 }));
 
 app.post('/api/payment/fail', asyncHandler(async (req, res) => {
-  const clientUrl = process.env.CLIENT_URL || 'http://localhost:3000';
   const { tran_id, amount, card_type } = req.body;
   const order = await ordersCollection.findOne({ tranId: tran_id });
 
@@ -664,7 +703,6 @@ app.post('/api/payment/fail', asyncHandler(async (req, res) => {
 }));
 
 app.post('/api/payment/cancel', asyncHandler(async (req, res) => {
-  const clientUrl = process.env.CLIENT_URL || 'http://localhost:3000';
   const { tran_id, amount, card_type } = req.body;
   const order = await ordersCollection.findOne({ tranId: tran_id });
 
