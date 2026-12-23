@@ -676,31 +676,7 @@ app.post('/api/payment/success', asyncHandler(async (req, res) => {
   return res.redirect(`${clientUrl}/payment/success?tranId=${encodeURIComponent(tran_id)}`);
 }));
 
-app.post('/api/payment/fail', asyncHandler(async (req, res) => {
-  const { tran_id, amount, card_type } = req.body;
-  const order = await ordersCollection.findOne({ tranId: tran_id });
 
-  if (order) {
-    await ordersCollection.updateOne(
-      { _id: order._id },
-      { $set: { status: 'failed', paymentStatus: 'unpaid' } }
-    );
-    await paymentsCollection.insertOne({
-      orderId: order._id,
-      batchId: order.batchId,
-      tranId: tran_id,
-      amount: Number(amount || order.totalAmount),
-      currency: 'BDT',
-      status: 'FAILED',
-      cardType: card_type || 'Unknown',
-      buyerEmail: order.buyerEmail,
-      operatorEmail: order.operatorEmail,
-      cropName: order.cropName,
-      createdAt: new Date(),
-    });
-  }
-  res.redirect(`${clientUrl}/payment/fail?tranId=${encodeURIComponent(tran_id || '')}`);
-}));
 
 app.post('/api/payment/cancel', asyncHandler(async (req, res) => {
   const { tran_id, amount, card_type } = req.body;
