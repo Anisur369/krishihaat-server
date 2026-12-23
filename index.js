@@ -940,22 +940,7 @@ app.get('/api/operator/stats', verifyToken, verifyOperator, asyncHandler(async (
 }));
 
 // ---------------- Admin: Crops, Users, Batches, Payments, Stats ----------------
-app.post('/api/crops', verifyToken, verifyAdmin, asyncHandler(async (req, res) => {
-  const doc = {
-    name: String(req.body.name || '').trim(),
-    category: String(req.body.category || '').trim(),
-    image: String(req.body.image || '').trim(),
-    season: String(req.body.season || '').trim(),
-    description: String(req.body.description || '').trim(),
-    isActive: req.body.isActive !== false,
-    createdAt: new Date(),
-  };
-  if (!doc.name || !doc.category) {
-    return res.status(400).json({ message: 'Crop name and category are required' });
-  }
-  const result = await cropsCollection.insertOne(doc);
-  res.status(201).json({ crop: { _id: result.insertedId, ...doc } });
-}));
+
 
 app.patch('/api/crops/:id', verifyToken, verifyAdmin, asyncHandler(async (req, res) => {
   const oid = toObjectId(req.params.id);
